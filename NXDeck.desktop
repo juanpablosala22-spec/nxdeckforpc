@@ -1,0 +1,9 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=NXDeck
+Comment=Launcher de juegos y aplicaciones
+Exec=sh -c '"$(dirname "$(readlink -f %k)")/ejecutar-NXDeck.sh"'
+Path=
+Terminal=false
+Categories=Game;Utility;

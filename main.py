@@ -214,6 +214,7 @@ def _read_evdev_loop(path, stop_ev):
         313: 7,     # BTN_TR2 / RT
         314: 8,     # BTN_SELECT
         315: 9,     # BTN_START
+        316: 9,     # BTN_MODE / HOME
         317: 10,    # BTN_THUMBL
         318: 11,    # BTN_THUMBR
         544: 12,    # BTN_DPAD_UP
@@ -670,7 +671,10 @@ def _start_linux_overlay():
     proc = _LINUX_OVERLAY_PROC.get("proc")
     if proc is not None and proc.poll() is None:
         return
-    cmd = [sys.executable, overlay_script, "--parent", str(os.getpid())]
+    # En un bundle PyInstaller, sys.executable es NXDeck y no puede ejecutar
+    # directamente un .py. El overlay se lanza con Python del sistema.
+    python_cmd = "python3" if getattr(sys, "frozen", False) else sys.executable
+    cmd = [python_cmd, overlay_script, "--parent", str(os.getpid())]
     _LINUX_OVERLAY_PROC["proc"] = subprocess.Popen(cmd, start_new_session=True)
 
 
@@ -1095,16 +1099,14 @@ def _launch_pc_app(app_key):
     for p in spec.get("paths", []):
         if p and os.path.isabs(p) and os.path.exists(p):
             try:
-                subprocess.Popen([p])
-                return True
+                return subprocess.Popen([p])
             except Exception:
                 pass
     for n in spec.get("which", []):
         exe = shutil.which(n) if n else None
         if exe:
             try:
-                subprocess.Popen([exe])
-                return True
+                return subprocess.Popen([exe])
             except Exception:
                 pass
     url = spec.get("url")
@@ -1226,6 +1228,78 @@ def _query_usage_events(begin, end):
     return out
 
 
+_ACTIVE_SESSIONS = {}  # stat_key -> start_ms
+_PC_PROCS = {}         # stat_key -> subprocess.Popen
+
+
+def _commit_active_session(stat_key, now_ms=None):
+    if not stat_key:
+        return 0
+    start_ms = _ACTIVE_SESSIONS.pop(stat_key, None)
+    if start_ms is None:
+        return 0
+    end_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    elapsed = max(0, end_ms - int(start_ms))
+    if elapsed > 0:
+        app = App.get_running_app()
+        if app and hasattr(app, "config_data"):
+            pt = dict(app.config_data.get("playtime_ms") or {})
+            pt[stat_key] = int(pt.get(stat_key) or 0) + elapsed
+            app.config_data["playtime_ms"] = pt
+            app.save_config()
+    return elapsed
+
+
+def _commit_all_active_sessions():
+    now_ms = int(time.time() * 1000)
+    for k in list(_ACTIVE_SESSIONS.keys()):
+        _commit_active_session(k, now_ms)
+
+
+def _start_session_timer(stat_key):
+    if not stat_key:
+        return
+    now_ms = int(time.time() * 1000)
+    if stat_key in _ACTIVE_SESSIONS:
+        _commit_active_session(stat_key, now_ms)
+    _ACTIVE_SESSIONS[stat_key] = now_ms
+
+
+def _register_pc_proc(stat_key, proc):
+    if stat_key and proc is not None:
+        _PC_PROCS[stat_key] = proc
+
+
+def stop_launched_game(data):
+    key = _stat_key(data) if data else ""
+    _commit_active_session(key)
+    stopped = False
+
+    if is_linux_desktop() and _lp:
+        try:
+            if hasattr(_lp, "stop_for_key"):
+                stopped = bool(_lp.stop_for_key(key)) or stopped
+            elif hasattr(_lp, "stop_current"):
+                stopped = bool(_lp.stop_current()) or stopped
+        except Exception:
+            pass
+
+    proc = _PC_PROCS.pop(key, None)
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+            stopped = True
+        except Exception:
+            pass
+
+    return stopped
+
+
 def record_launch(data):
     """Pone la app lanzada primera en la fila (se guarda el orden de recientes)."""
     try:
@@ -1261,10 +1335,13 @@ def launch(data):
             pass
 
     record_launch(data)
+    skey = _stat_key(data)
 
     linfo = data.get("linux")
     if is_linux_desktop() and isinstance(linfo, dict):
-        proc, err = _lp.launch(linfo)
+        linfo_run = dict(linfo)
+        linfo_run["stat_key"] = skey
+        proc, err = _lp.launch(linfo_run)
         if err or proc is None:
             play_sound("Error.wav")
             try:
@@ -1274,6 +1351,9 @@ def launch(data):
                     st._toast_msg(err or "No se pudo abrir el elemento.")
             except Exception:
                 pass
+        else:
+            _start_session_timer(skey)
+            _register_pc_proc(skey, proc)
         return
 
     if is_pc_mode():
@@ -1283,8 +1363,13 @@ def launch(data):
             return
         if pc.startswith("http"):
             webbrowser.open(pc)
+            _start_session_timer(skey)
         elif pc in PC_APPS:
-            _launch_pc_app(pc)
+            res = _launch_pc_app(pc)
+            if res:
+                _start_session_timer(skey)
+                if hasattr(res, "poll"):
+                    _register_pc_proc(skey, res)
         elif pc == "discord":
             paths = [
                 os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe"),
@@ -1294,18 +1379,22 @@ def launch(data):
             for p in paths:
                 if os.path.exists(p):
                     if "Update.exe" in p:
-                        subprocess.Popen([p, "--processStart", "Discord.exe"])
+                        proc = subprocess.Popen([p, "--processStart", "Discord.exe"])
                     else:
-                        subprocess.Popen([p])
+                        proc = subprocess.Popen([p])
+                    _start_session_timer(skey)
+                    _register_pc_proc(skey, proc)
                     return
             play_sound("Error.wav")
         elif pc == "explorer":
             if platform.system() == "Windows":
-                subprocess.Popen(["explorer"])
+                proc = subprocess.Popen(["explorer"])
             elif platform.system() == "Darwin":
-                subprocess.Popen(["open", os.path.expanduser("~")])
+                proc = subprocess.Popen(["open", os.path.expanduser("~")])
             else:
-                subprocess.Popen(["xdg-open", os.path.expanduser("~")])
+                proc = subprocess.Popen(["xdg-open", os.path.expanduser("~")])
+            _start_session_timer(skey)
+            _register_pc_proc(skey, proc)
     else:
         pkg = data.get("pkg")
         if not pkg:
@@ -2100,7 +2189,7 @@ class HomeScreen(Screen):
             gdata = self._gtiles[self.game_sel].data
             ttxt = gdata.get("name", "")
             ms = (_get_app_config().get("playtime_ms") or {}).get(_stat_key(gdata), 0)
-            if not IS_PC and ms >= 60000:
+            if ms >= 60000:
                 ttxt += f"   -   {format_playtime(ms)} jugados"
             self._sel_title.text = ttxt
             self._sel_title.opacity = 1
@@ -2204,6 +2293,13 @@ class HomeScreen(Screen):
         self._close_game_info_modal()
         play_sound("Enter & Back.wav")
 
+        skey = _stat_key(data)
+        was_running = skey in _ACTIVE_SESSIONS
+        _commit_active_session(skey)
+        if was_running:
+            _start_session_timer(skey)
+        self.refresh_playtime()
+
         ver_txt = _resolve_game_version(data)
         ms_played = _get_game_playtime_ms(data)
         hours_txt = _format_hours_played(ms_played)
@@ -2212,9 +2308,9 @@ class HomeScreen(Screen):
         backdrop = FloatLayout(size_hint=(1, 1), pos=(0, 0))
         with backdrop.canvas.before:
             Color(0, 0, 0, 0.68)
-            Rectangle(pos=backdrop.pos, size=backdrop.size)
-        backdrop.bind(pos=lambda inst, val: setattr(inst.canvas.before.children[1], "pos", val),
-                      size=lambda inst, val: setattr(inst.canvas.before.children[1], "size", val))
+            bg_rect = Rectangle(pos=backdrop.pos, size=backdrop.size)
+        backdrop.bind(pos=lambda inst, val, r=bg_rect: setattr(r, "pos", val),
+                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
         card = BoxLayout(
             orientation="vertical",
@@ -2289,15 +2385,17 @@ class HomeScreen(Screen):
             bold=True,
             font_size=dp(15),
         )
-        btn_close.bind(on_release=lambda *a: self._close_game_info_modal(stop_active=True))
+        btn_close.bind(on_release=lambda *a, g=data: self._close_game_info_modal(stop_active=True, game_data=g))
         card.add_widget(btn_close)
 
         backdrop.add_widget(card)
         self._info_modal = backdrop
+        self._info_modal_data = data
         if self._root:
             self._root.add_widget(backdrop)
 
-    def _close_game_info_modal(self, stop_active=False):
+    def _close_game_info_modal(self, stop_active=False, game_data=None):
+        target_data = game_data if game_data is not None else getattr(self, "_info_modal_data", None)
         modal = getattr(self, "_info_modal", None)
         if modal is not None:
             try:
@@ -2306,16 +2404,15 @@ class HomeScreen(Screen):
             except Exception:
                 pass
             self._info_modal = None
+            self._info_modal_data = None
         if stop_active:
             play_sound("Enter & Back.wav")
             try:
-                if is_linux_desktop() and _lp and hasattr(_lp, "stop_current"):
-                    _lp.stop_current()
+                stop_launched_game(target_data)
             except Exception:
                 pass
             try:
-                if hasattr(self, "_scroll_hints_back"):
-                    pass
+                self._update_games()
                 if self._root:
                     Window.raise_window()
             except Exception:
@@ -2329,8 +2426,12 @@ class HomeScreen(Screen):
                 self._close_game_info_modal()
                 return True
             return True
-        if key in (ord('x'), ord('h'), 1073741922, 1073741944):
-            if self._focus == "games" and self._gtiles:
+        cp = (codepoint or "").lower()
+        if key in (ord('x'), ord('X'), ord('h'), ord('H'), 1073741922, 1073741944) or cp in ("x", "h"):
+            if self._gtiles:
+                self._focus = "games"
+                self._update_games()
+                self._update_dock()
                 self._open_game_info_modal(self._gtiles[self.game_sel].data)
                 return True
 
@@ -2372,8 +2473,11 @@ class HomeScreen(Screen):
             self._activate_selected()
         elif buttonid == 1:
             self._nav_up()
-        elif buttonid == 2 or buttonid == 9:
-            if self._focus == "games" and self._gtiles:
+        elif buttonid in (2, 7, 8, 9, 10):
+            if self._gtiles:
+                self._focus = "games"
+                self._update_games()
+                self._update_dock()
                 self._open_game_info_modal(self._gtiles[self.game_sel].data)
         elif buttonid == 3:
             launch({"action": "import_apps"})
@@ -2432,6 +2536,7 @@ class HomeScreen(Screen):
 
     def on_enter(self):
         play_sound("Home.wav")
+        _commit_all_active_sessions()
         self.reload_games()
         self.refresh_playtime()
         self.opacity = 0
@@ -3730,6 +3835,7 @@ class SwitchLauncherApp(App):
 
     def on_resume(self):
         resume_overlay_if_pending()
+        _commit_all_active_sessions()
         try:
             self.root.get_screen("home").refresh_playtime()
         except Exception:
@@ -3784,5 +3890,6 @@ if __name__ == "__main__":
         start_linux_controller_fallback()
         app_inst.run()
     finally:
+        _commit_all_active_sessions()
         stop_linux_controller_fallback()
         stop_overlay()

@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -879,6 +880,50 @@ def build_command(info):
     return None
 
 
+_ACTIVE_PROCS = {}
+_LAST_PROC_KEY = None
+_PROCS_LOCK = threading.Lock()
+
+
+def stop_for_key(key=None):
+    """Detiene el proceso activo asociado a `key` (o el último lanzado si `key` es None)."""
+    global _LAST_PROC_KEY
+    target_key = key or _LAST_PROC_KEY
+    proc = None
+    with _PROCS_LOCK:
+        if target_key and target_key in _ACTIVE_PROCS:
+            proc = _ACTIVE_PROCS.pop(target_key)
+        elif _ACTIVE_PROCS:
+            k, proc = _ACTIVE_PROCS.popitem()
+            if k == _LAST_PROC_KEY:
+                _LAST_PROC_KEY = None
+        if target_key == _LAST_PROC_KEY:
+            _LAST_PROC_KEY = None
+
+    if proc is None:
+        return False
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+        return True
+    except Exception:
+        return False
+
+
+def stop_current():
+    return stop_for_key(None)
+
+
 def launch(info):
     """Lanza el programa o la ROM. Devuelve (Popen, None) o (None, motivo)."""
     argv = build_command(info)
@@ -891,6 +936,10 @@ def launch(info):
         log.write(("\n[%s] %s\n" % (time.strftime("%H:%M:%S"), " ".join(shlex.quote(a) for a in argv))).encode())
         proc = subprocess.Popen(argv, cwd=info.get("cwd") or None, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=log, start_new_session=True)
+        key = info.get("stat_key") or info.get("path") or " ".join(argv)
+        with _PROCS_LOCK:
+            _ACTIVE_PROCS[key] = proc
+            _LAST_PROC_KEY = key
         return proc, None
     except Exception as e:
         return None, str(e)

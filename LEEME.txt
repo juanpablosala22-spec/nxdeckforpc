@@ -1,0 +1,28 @@
+NXDeck para Linux (CachyOS / Arch Linux)
+========================================
+
+IMPORTANTE: este paquete contiene el proyecto preparado para compilar en Linux.
+No incluye un binario Linux ya compilado: PyInstaller debe compilarse en el Linux
+final para enlazar correctamente sus bibliotecas gráficas (Kivy/SDL).
+
+COMPILAR EN CACHYOS
+1. Extraé esta carpeta en tu Steam Book.
+2. Abrí una terminal dentro de la carpeta NXDeck-Linux.
+3. Si falta Tkinter, ejecutá: sudo pacman -S tk
+4. Ejecutá:
+       chmod +x compilar-linux.sh ejecutar-NXDeck.sh
+       ./compilar-linux.sh
+5. Al terminar, iniciá NXDeck con:
+       ./ejecutar-NXDeck.sh
+
+El ejecutable generado queda en:
+       dist/NXDeck/NXDeck
+
+Para volver a compilar, ejecutá otra vez ./compilar-linux.sh.
+La primera compilación necesita internet para descargar Kivy y PyInstaller.
+
+NOTAS
+- Se excluyó el entorno .venv del ZIP original porque era un entorno de
+  desarrollo y no contenía Kivy; se crea uno limpio durante la compilación.
+- El overlay de Linux se ejecuta con python3 del sistema y requiere Tkinter.
+- Los emuladores y programas que NXDeck detecta se instalan por separado.

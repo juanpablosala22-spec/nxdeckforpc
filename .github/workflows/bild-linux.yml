@@ -1,0 +1,44 @@
+name: Build NXDeck for Linux
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build inside Arch Linux (CachyOS-compatible environment)
+        run: |
+          docker run --rm \\
+            -v "$GITHUB_WORKSPACE:/src" \\
+            -w /src \\
+            archlinux:latest bash -euxo pipefail -c '
+              pacman -Syu --noconfirm
+              pacman -S --noconfirm --needed \\
+                python python-pip tk base-devel \\
+                mesa libglvnd sdl2 sdl2_image sdl2_mixer sdl2_ttf \\
+                zlib libpng freetype
+              python -m venv .venv
+              .venv/bin/python -m pip install --upgrade pip setuptools wheel
+              .venv/bin/python -m pip install kivy pyinstaller
+              .venv/bin/pyinstaller --noconfirm --clean NXDeck.spec
+              test -x dist/NXDeck/NXDeck
+              tar -czf NXDeck-Linux-x86_64.tar.gz -C dist NXDeck
+            '
+
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v4
+        with:
+          name: NXDeck-Linux-x86_64
+          path: NXDeck-Linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 14

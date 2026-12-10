@@ -671,10 +671,7 @@ def _start_linux_overlay():
     proc = _LINUX_OVERLAY_PROC.get("proc")
     if proc is not None and proc.poll() is None:
         return
-    # En un bundle PyInstaller, sys.executable es NXDeck y no puede ejecutar
-    # directamente un .py. El overlay se lanza con Python del sistema.
-    python_cmd = "python3" if getattr(sys, "frozen", False) else sys.executable
-    cmd = [python_cmd, overlay_script, "--parent", str(os.getpid())]
+    cmd = [sys.executable, overlay_script, "--parent", str(os.getpid())]
     _LINUX_OVERLAY_PROC["proc"] = subprocess.Popen(cmd, start_new_session=True)
 
 
